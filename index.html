@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Магнитная рыбалка</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a1a;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    overflow: hidden;
+    font-family: sans-serif;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    border-radius: 12px;
+    box-shadow: 0 0 40px rgba(0, 100, 255, 0.3);
+  cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// Fixed canvas size
+const W = 480, H = 640;
+
+canvas.width = W;
+canvas.height = H;
+
+// --- Scale canvas to fit viewport ---
+function resizeCanvas() {
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H, 1);
+  canvas.style.width = (W * scale) + 'px';
+  canvas.style.height = (H * scale) + 'px';
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+// --- Game state ---
+let state = 'menu'; // menu | playing | gameover_time | gameover_bomb
+let score = 0;
+let timeLeft = 60;
+let timerInterval = null;
+let difficultyTimer = 0; // frames elapsed
+let speedMultiplier = 1;
+let bombCount = 3;
+let coinCount = 7;
+let pressing = false;
+
+// Magnet
+const magnet = {
+  x: W / 2,
+  y: 40,          // top rest position
+  restY: 40,
+  width: 48,
+  height: 30,
+  speed: 3,
+  stuckCoins: [],  // coins attached
+  attractRadius: 40
+};
+
+// Objects arrays
+let coins = [];
+let bombs = [];
+let particles = [];
+let bubbles = []; // ambient bubbles
+
+// --- Utility ---
+function rand(a, b) { return Math.random() * (b - a) + a; }
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+// --- Create floating objects ---
+function createCoin() {
+  return {
+    x: rand(30, W - 30),
+    y: rand(H * 0.55, H - 40),
+    r: rand(10, 12),
+    vx: rand(-1.5, 1.5) || 0.5,
+    vy: rand(-1, 1) || 0.3,
+    dirTimer: rand(60, 120), // frames until direction change
+    stuck: false,
+    wobble: rand(0, Math.PI * 2),
+    wobbleSpeed: rand(0.02, 0.05)
+  };
+}
+
+function createBomb() {
+  return {
+    x: rand(30, W - 30),
+    y: rand(H * 0.6, H - 40),
+    r: rand(12, 15),
+    vx: rand(-2, 2) || 0.5,
+    vy: rand(-1.2, 1.2) || 0.3,
+    dirTimer: rand(60, 120),
+    wobble: rand(0, Math.PI * 2),
+    wobbleSpeed: rand(0.02, 0.04)
+  };
+}
+
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    particles.push({
+      x, y,
+      vx: rand(-2.5, 2.5),
+      vy: rand(-3, -0.5),
+      life: rand(20, 40),
+      maxLife: 40,
+      r: rand(2, 5),
+      color
+    });
+  }
+}
+
+function spawnBubble() {
+  bubbles.push({
+    x: rand(10, W - 10),
+    y: H + 10,
+    r: rand(2, 6),
+    speed: rand(0.3, 1.2),
+    wobble: rand(0, Math.PI * 2),
+    alpha: rand(0.1, 0.35)
+  });
+}
+
+// --- Init game ---
+function initGame() {
+  score = 0;
+  timeLeft = 60;
+  difficultyTimer = 0;
+  speedMultiplier = 1;
+  bombCount = 3;
+  coinCount = 7;
+  pressing = false;
+  magnet.y = magnet.restY;
+  magnet.stuckCoins = [];
+  coins = [];
+  bombs = [];
+  particles = [];
+  bubbles = [];
+
+  for (let i = 0; i < coinCount; i++) coins.push(createCoin());
+  for (let i = 0; i < bombCount; i++) bombs.push(createBomb());
+  for (let i = 0; i < 15; i++) {
+ const b = { x: rand(10, W - 10), y: rand(0, H), r: rand(2, 6), speed: rand(0.3, 1.2), wobble: rand(0, Math.PI * 2), alpha: rand(0.1, 0.35) };
+    bubbles.push(b);
+  }
+}
+
+// --- Update ---
+function update() {
+  if (state !== 'playing') return;
+
+  // Difficulty progression
+  difficultyTimer++;
+  if (difficultyTimer % (60 * 15) === 0) { // every 15s
+    speedMultiplier += 0.2;
+  }
+  if (difficultyTimer % (60 * 20) === 0) { // every 20s
+    bombCount++;
+    bombs.push(createBomb());
+  }
+
+  // Move magnet
+  if (pressing) {
+    magnet.y += magnet.speed * 1.8;
+    if (magnet.y > H - 30) magnet.y = H - 30;
+  } else {
+    magnet.y -= magnet.speed * 1.4;
+    if (magnet.y < magnet.restY) magnet.y = magnet.restY;
+  }
+
+  const magnetBottom = magnet.y + magnet.height / 2;
+
+  // Check if magnet returned to top — score stuck coins
+  if (magnet.y <= magnet.restY && magnet.stuckCoins.length > 0) {
+    for (const c of magnet.stuckCoins) {
+      score++;
+      spawnParticles(magnet.x, magnet.y + magnet.height, '#FFD700', 10);
+    }
+    magnet.stuckCoins = [];
+    // Respawn coins
+    while (coins.length < coinCount) coins.push(createCoin());
+  }
+
+  // Update coins
+  const sm = speedMultiplier;
+  for (let i = coins.length - 1; i >= 0; i--) {
+    const c = coins[i];
+    if (c.stuck) continue;
+
+    // Wobble
+    c.wobble += c.wobbleSpeed;
+
+    // Direction timer
+    c.dirTimer--;
+    if (c.dirTimer <= 0) {
+      c.vx = rand(-1.5, 1.5) || 0.5;
+      c.vy = rand(-1, 1) || 0.3;
+      c.dirTimer = rand(60, 120);
+    }
+
+    c.x += c.vx * sm;
+    c.y += c.vy * sm;
+    c.x += Math.sin(c.wobble) * 0.3;
+
+    // Bounds
+    if (c.x < c.r) { c.x = c.r; c.vx *= -1; }
+    if (c.x > W - c.r) { c.x = W - c.r; c.vx *= -1; }
+    if (c.y < H * 0.5) { c.y = H * 0.5; c.vy *= -1; }
+    if (c.y > H - c.r - 10) { c.y = H - c.r - 10; c.vy *= -1; }
+
+    // Attract to magnet
+    const d = dist(c, { x: magnet.x, y: magnetBottom });
+    if (d < magnet.attractRadius && pressing) {
+      c.stuck = true;
+      magnet.stuckCoins.push(c);
+      spawnParticles(c.x, c.y, '#FFD700', 6);
+    }
+  }
+
+  // Remove stuck coins from main array
+  coins = coins.filter(c => !c.stuck);
+
+  // Update bombs
+  for (const b of bombs) {
+    b.wobble += b.wobbleSpeed;
+    b.dirTimer--;
+    if (b.dirTimer <= 0) {
+      b.vx = rand(-2, 2) || 0.5;
+      b.vy = rand(-1.2, 1.2) || 0.3;
+      b.dirTimer = rand(60, 120);
+    }
+
+    b.x += b.vx * sm * 1.2;
+    b.y += b.vy * sm * 1.2;
+    b.x += Math.sin(b.wobble) * 0.4;
+
+    if (b.x < b.r) { b.x = b.r; b.vx *= -1; }
+    if (b.x > W - b.r) { b.x = W - b.r; b.vx *= -1; }
+    if (b.y < H * 0.5) { b.y = H * 0.5; b.vy *= -1; }
+    if (b.y > H - b.r - 10) { b.y = H - b.r - 10; b.vy *= -1; }
+
+    // Collision with magnet
+    const d = dist(b, { x: magnet.x, y: magnetBottom });
+    if (d < b.r + 20) {
+      state = 'gameover_bomb';
+      spawnParticles(magnet.x, magnetBottom, '#FF4444', 20);
+      clearInterval(timerInterval);
+      return;
+    }
+  }
+
+  // Update particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  // Ambient bubbles
+  if (Math.random() < 0.03) spawnBubble();
+  for (let i = bubbles.length - 1; i >= 0; i--) {
+    const b = bubbles[i];
+    b.y -= b.speed;
+    b.wobble += 0.02;
+    b.x += Math.sin(b.wobble) * 0.3;
+    if (b.y < -10) bubbles.splice(i, 1);
+  }
+}
+
+// --- Draw ---
+function drawBackground() {
+  // Dark blue gradient — water
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#0b1628');
+  grad.addColorStop(0.3, '#0d2147');
+  grad.addColorStop(0.7, '#0a1a3a');
+  grad.addColorStop(1, '#060e1f');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Light rays from top
+  ctx.save();
+  ctx.globalAlpha = 0.04;
+  const t = Date.now() * 0.0005;
+  for (let i = 0; i < 5; i++) {
+    const x = 80 + i * 90 + Math.sin(t + i) * 20;
+    ctx.beginPath();
+    ctx.moveTo(x - 15, 0);
+    ctx.lineTo(x + 15, 0);
+    ctx.lineTo(x + 50 + Math.sin(t + i * 2) * 10, H);
+    ctx.lineTo(x - 50 + Math.sin(t + i * 2) * 10, H);
+    ctx.closePath();
+    ctx.fillStyle = '#4488cc';
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Bubbles
+  for (const b of bubbles) {
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, Math.max(0.5, b.r), 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(150, 200, 255, ${b.alpha})`;
+    ctx.fill();
+  }
+}
+
+function drawRope() {
+  ctx.beginPath();
+  ctx.moveTo(magnet.x, 0);
+  // Slight curve
+  const midY = magnet.y * 0.5;
+  const sway = Math.sin(Date.now() * 0.002) * 3;
+  ctx.quadraticCurveTo(magnet.x + sway, midY, magnet.x, magnet.y - magnet.height / 2);
+  ctx.strokeStyle = 'rgba(180, 180, 180, 0.6)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+function drawMagnet() {
+  const mx = magnet.x;
+  const my = magnet.y;
+
+  // Magnet body (horseshoe shape)
+  ctx.save();
+  ctx.translate(mx, my);
+
+  // Glow when pressing
+  if (pressing && state === 'playing') {
+    ctx.beginPath();
+    ctx.arc(0, 5, magnet.attractRadius, 0, Math.PI * 2);
+    const glow = ctx.createRadialGradient(0, 5, 5, 0, 5, magnet.attractRadius);
+    glow.addColorStop(0, 'rgba(0, 150, 255, 0.15)');
+    glow.addColorStop(1, 'rgba(0, 150, 255, 0)');
+    ctx.fillStyle = glow;
+    ctx.fill();
+  }
+
+  // Left leg
+  ctx.fillStyle = '#cc3333';
+  ctx.beginPath();
+  ctx.roundRect(-22, -8, 10, 32, 3);
+  ctx.fill();
+
+  // Right leg
+  ctx.beginPath();
+  ctx.roundRect(12, -8, 10, 32, 3);
+  ctx.fill();
+
+  // Top connection
+  ctx.fillStyle = '#cc3333';
+  ctx.beginPath();
+  ctx.roundRect(-22, -14, 44, 10, 5);
+  ctx.fill();
+
+  // Left pole tip (blue/N)
+  ctx.fillStyle = '#3366cc';
+  ctx.beginPath();
+  ctx.roundRect(-24, 20, 14, 10, 3);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 9px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('N', -17, 25);
+
+  // Right pole tip (red/S)
+  ctx.fillStyle = '#cc3333';
+  ctx.beginPath();
+  ctx.roundRect(10, 20, 14, 10, 3);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.fillText('S', 17, 25);
+
+  // Hook at bottom center
+  ctx.beginPath();
+  ctx.arc(0, 36, 4, 0, Math.PI * 2);
+  ctx.strokeStyle = '#aaa';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.restore();
+
+  // Draw stuck coins under magnet
+  for (let i = 0; i < magnet.stuckCoins.length; i++) {
+    const c = magnet.stuckCoins[i];
+    const offsetY = my + 44 + i * 16;
+    drawCoinShape(mx + (i % 2 === 0 ? -10 : 10), offsetY, c.r);
+  }
+}
+
+function drawCoinShape(x, y, r) {
+  // Gold coin
+  const grad = ctx.createRadialGradient(x - 2, y - 2, 1, x, y, r);
+  grad.addColorStop(0, '#FFE566');
+  grad.addColorStop(0.6, '#FFD700');
+  grad.addColorStop(1, '#CC9900');
+  ctx.beginPath();
+  ctx.arc(x, y, Math.max(1, r), 0, Math.PI * 2);
+  ctx.fillStyle = grad;
+  ctx.fill();
+  ctx.strokeStyle = '#AA8800';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Dollar sign or ruble sign
+  ctx.fillStyle = '#AA8800';
+  ctx.font = `bold ${Math.round(r * 1.1)}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('$', x, y + 1);
+}
+
+function drawBombShape(x, y, r, wobble) {
+  // Body
+  const grad = ctx.createRadialGradient(x - 2, y - 2, 1, x, y, r);
+  grad.addColorStop(0, '#555');
+  grad.addColorStop(0.7, '#333');
+  grad.addColorStop(1, '#111');
+  ctx.beginPath();
+  ctx.arc(x, y, Math.max(1, r), 0, Math.PI * 2);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Cross
+  ctx.strokeStyle = '#ff4444';
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = 'round';
+  const s = r * 0.5;
+  ctx.beginPath();
+  ctx.moveTo(x - s, y - s);
+  ctx.lineTo(x + s, y + s);
+  ctx.moveTo(x + s, y - s);
+  ctx.lineTo(x - s, y + s);
+  ctx.stroke();
+
+  // Fuse
+  ctx.beginPath();
+  ctx.moveTo(x, y - r);
+  ctx.quadraticCurveTo(x + 5, y - r - 8, x + 2, y - r - 12);
+  ctx.strokeStyle = '#8B7355';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Spark
+  const sparkPhase = (Date.now() * 0.01 + wobble * 10) % 1;
+  if (sparkPhase < 0.7) {
+    ctx.beginPath();
+    ctx.arc(x + 2, y - r - 12, 3 + sparkPhase * 2, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255, 200, 50, ${1 - sparkPhase})`;
+    ctx.fill();
+  }
+}
+
+function drawCoins() {
+  for (const c of coins) {
+    if (c.stuck) continue;
+    drawCoinShape(c.x, c.y, c.r);
+  }
+}
+
+function drawBombs() {
+  for (const b of bombs) {
+    drawBombShape(b.x, b.y, b.r, b.wobble);
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, Math.max(0.5, p.r * (p.life / p.maxLife)), 0, Math.PI * 2);
+    ctx.fillStyle = p.color;
+    ctx.globalAlpha = p.life / p.maxLife;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawUI() {
+  // Score
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`Счёт: ${score}`, 16, 14);
+
+  // Time
+  ctx.textAlign = 'right';
+  const timeColor = timeLeft <= 10 ? '#ff6666' : '#fff';
+  ctx.fillStyle = timeColor;
+  ctx.fillText(`Время: ${timeLeft}`, W - 16, 14);
+
+  // Hint at bottom
+  if (state === 'playing') {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.font = '16px sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.fillText('Зажми пробел чтобы опустить магнит', W / 2, H - 12);
+  }
+}
+
+function drawOverlay(title, subtitle, btnText) {
+  // Darken
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Title
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 36px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, W / 2, H / 2 - 50);
+
+  // Subtitle
+  if (subtitle) {
+    ctx.font = '24px sans-serif';
+    ctx.fillStyle = '#ccd';
+    ctx.fillText(subtitle, W / 2, H / 2 + 5);
+  }
+
+  // Button
+  const bx = W / 2, by = H / 2 + 70, bw = 200, bh = 52, br = 12;
+  ctx.beginPath();
+  ctx.roundRect(bx - bw / 2, by - bh / 2, bw, bh, br);
+  const btnGrad = ctx.createLinearGradient(bx, by - bh / 2, bx, by + bh / 2);
+  btnGrad.addColorStop(0, '#2277dd');
+  btnGrad.addColorStop(1, '#1155aa');
+  ctx.fillStyle = btnGrad;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px sans-serif';
+  ctx.fillText(btnText, bx, by + 1);
+
+  // Store button bounds for click detection
+  overlayButton = { x: bx - bw / 2, y: by - bh / 2, w: bw, h: bh };
+}
+
+let overlayButton = null;
+
+function draw() {
+  drawBackground();
+
+  if (state === 'playing' || state === 'gameover_bomb' || state === 'gameover_time') {
+    drawCoins();
+    drawBombs();
+    drawRope();
+    drawMagnet();
+    drawParticles();
+    drawUI();
+  }
+
+  if (state === 'menu') {
+    drawRope();
+    drawMagnet();
+    drawOverlay('Магнитная рыбалка', 'Собирай монеты, избегай бомб!', 'Играть');
+  }
+
+  if (state === 'gameover_bomb') {
+    drawOverlay('Бомба!', `Счёт: ${score}`, 'Играть снова');
+  }
+
+  if (state === 'gameover_time') {
+    drawOverlay('Время вышло!', `Счёт: ${score}`, 'Играть снова');
+  }
+}
+
+// --- Game loop ---
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// --- Start / Restart ---
+function startGame() {
+  initGame();
+  state = 'playing';
+  overlayButton = null;
+
+  clearInterval(timerInterval);
+  timerInterval = setInterval(() => {
+    if (state !== 'playing') return;
+    timeLeft--;
+    if (timeLeft <= 0) {
+      timeLeft = 0;
+      state = 'gameover_time';
+      clearInterval(timerInterval);
+    }
+  }, 1000);
+}
+
+// --- Input: check overlay button ---
+function isInsideButton(px, py) {
+  if (!overlayButton) return false;
+  // Convert canvas coordinates
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  const cx = (px - rect.left) * scaleX;
+  const cy = (py - rect.top) * scaleY;
+  return cx >= overlayButton.x && cx <= overlayButton.x + overlayButton.w &&
+         cy >= overlayButton.y && cy <= overlayButton.y + overlayButton.h;
+}
+
+// Keyboard
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (state === 'menu' || state === 'gameover_bomb' || state === 'gameover_time') {
+      startGame();
+    }
+    pressing = true;
+  }
+});
+
+window.addEventListener('keyup', (e) => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    pressing = false;
+  }
+});
+
+// Mouse
+window.addEventListener('mousedown', (e) => {
+  if (state !== 'playing') {
+    if (isInsideButton(e.clientX, e.clientY)) {
+      startGame();
+    }
+    return;
+  }
+  pressing = true;
+});
+
+window.addEventListener('mouseup', () => {
+  pressing = false;
+});
+
+// Touch
+window.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  const touch = e.touches[0];
+  if (state !== 'playing') {
+    if (isInsideButton(touch.clientX, touch.clientY)) {
+      startGame();
+    }
+    return;
+  }
+  pressing = true;
+}, { passive: false });
+
+window.addEventListener('touchend', (e) => {
+  e.preventDefault();
+  pressing = false;
+}, { passive: false });
+
+// --- Kick off ---
+initGame();
+loop();
+</script>
+</body>
+</html>
